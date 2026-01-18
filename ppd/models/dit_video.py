@@ -1,11 +1,12 @@
 import math
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from timm.models.vision_transformer import Attention, PatchEmbed
 
 from .mlp import Mlp
-from timm.models.vision_transformer import Attention, PatchEmbed
 
 
 def modulate(x, shift, scale):
@@ -39,12 +40,16 @@ class TimestepEmbedder(nn.Module):
         # https://github.com/openai/glide-text2im/blob/main/glide_text2im/nn.py
         half = dim // 2
         freqs = torch.exp(
-            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+            -math.log(max_period)
+            * torch.arange(start=0, end=half, dtype=torch.float32)
+            / half
         ).to(device=t.device)
         args = t[:, None].float() * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
-            embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+            embedding = torch.cat(
+                [embedding, torch.zeros_like(embedding[:, :1])], dim=-1
+            )
         return embedding
 
     def forward(self, t):
@@ -61,23 +66,37 @@ class DiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, **block_kwargs):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, qk_norm=True, **block_kwargs)
+        self.attn = Attention(
+            hidden_size,
+            num_heads=num_heads,
+            qkv_bias=True,
+            qk_norm=True,
+            norm_layer=nn.LayerNorm,
+            **block_kwargs,
+        )
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
         approx_gelu = nn.GELU(approximate="tanh")
         self.mlp = Mlp(
-            in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=approx_gelu, drop=0
+            in_features=hidden_size,
+            hidden_features=mlp_hidden_dim,
+            act_layer=approx_gelu,
+            drop=0,
         )
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(), nn.Linear(hidden_size, 6 * hidden_size, bias=True)
         )
 
     def forward(self, x, c, pos=None):
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
-            c
-        ).chunk(6, dim=1)
-        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
-        x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.adaLN_modulation(c).chunk(6, dim=1)
+        )
+        x = x + gate_msa.unsqueeze(1) * self.attn(
+            modulate(self.norm1(x), shift_msa, scale_msa)
+        )
+        x = x + gate_mlp.unsqueeze(1) * self.mlp(
+            modulate(self.norm2(x), shift_mlp, scale_mlp)
+        )
         return x
 
 
@@ -89,7 +108,9 @@ class FinalLayer(nn.Module):
     def __init__(self, hidden_size, patch_size, out_channels):
         super().__init__()
         self.norm_final = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        self.linear = nn.Linear(hidden_size, patch_size * patch_size * out_channels, bias=True)
+        self.linear = nn.Linear(
+            hidden_size, patch_size * patch_size * out_channels, bias=True
+        )
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(), nn.Linear(hidden_size, 2 * hidden_size, bias=True)
         )
@@ -124,15 +145,20 @@ class DiT_Video(nn.Module):
         self.patch_size = patch_size
         self.depth = depth
 
-        self.x_embedder = PatchEmbed(input_size, patch_size*2, in_channels, hidden_size, bias=True)
+        self.x_embedder = PatchEmbed(
+            input_size, patch_size * 2, in_channels, hidden_size, bias=True
+        )
         self.t_embedder = TimestepEmbedder(hidden_size)
-        num_patches = (512//16) ** 2
+        num_patches = (512 // 16) ** 2
         self.pos_embed = nn.Parameter(
             torch.zeros(1, num_patches, hidden_size), requires_grad=False
         )
 
         self.blocks = nn.ModuleList(
-            [DiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)]
+            [
+                DiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio)
+                for _ in range(depth)
+            ]
         )
 
         self.temporal_blocks = nn.ModuleList(
@@ -140,12 +166,12 @@ class DiT_Video(nn.Module):
         )
 
         self.proj_fusion = nn.Sequential(
-                nn.Linear(hidden_size+2048, hidden_size*4),
-                nn.SiLU(),
-                nn.Linear(hidden_size*4, hidden_size*4),
-                nn.SiLU(),
-                nn.Linear(hidden_size*4, hidden_size*4),
-            )
+            nn.Linear(hidden_size + 2048, hidden_size * 4),
+            nn.SiLU(),
+            nn.Linear(hidden_size * 4, hidden_size * 4),
+            nn.SiLU(),
+            nn.Linear(hidden_size * 4, hidden_size * 4),
+        )
 
         self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
         self.initialize_weights()
@@ -162,8 +188,7 @@ class DiT_Video(nn.Module):
 
         # Initialize (and freeze) pos_embed by sin-cos embedding:
         pos_embed = get_2d_sincos_pos_embed(
-            self.pos_embed.shape[-1], 
-            (512//16, 512//16)
+            self.pos_embed.shape[-1], (512 // 16, 512 // 16)
         )
         self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
 
@@ -221,46 +246,47 @@ class DiT_Video(nn.Module):
         # for block in self.blocks:
         j = 0
         for i, block in enumerate(self.blocks):
-            if (i+1) > 21:
+            if (i + 1) > 21:
                 x = x.permute(1, 0, 2)
                 x = self.temporal_blocks[j](x, t)
                 x = x.permute(1, 0, 2)
                 j += 1
 
-            if (i+1) > 18:
-                ref0 = x[0].permute(1,0).reshape(1, D, H//8, W//8)
+            if (i + 1) > 18:
+                ref0 = x[0].permute(1, 0).reshape(1, D, H // 8, W // 8)
                 ref0 = F.avg_pool2d(ref0, kernel_size=4)
                 ref0 = ref0.flatten(2).permute(0, 2, 1)
                 ref0 = ref0.repeat(N, 1, 1)
 
-                ref1 = x[1].permute(1,0).reshape(1, D, H//8, W//8)
+                ref1 = x[1].permute(1, 0).reshape(1, D, H // 8, W // 8)
                 ref1 = F.avg_pool2d(ref1, kernel_size=4)
                 ref1 = ref1.flatten(2).permute(0, 2, 1)
                 ref1 = ref1.repeat(N, 1, 1)
 
-                ref2 = x[2].permute(1,0).reshape(1, D, H//8, W//8)
+                ref2 = x[2].permute(1, 0).reshape(1, D, H // 8, W // 8)
                 ref2 = F.avg_pool2d(ref2, kernel_size=4)
                 ref2 = ref2.flatten(2).permute(0, 2, 1)
                 ref2 = ref2.repeat(N, 1, 1)
 
                 x = torch.cat([x, ref0, ref1, ref2], dim=1)
-            
+
             x = block(x, t)
 
-            if (i+1) > 18:
-                x = x[:, :4*L]
-            if i == (self.depth//2)-1:
+            if (i + 1) > 18:
+                x = x[:, : 4 * L]
+            if i == (self.depth // 2) - 1:
                 semantics = F.normalize(semantics, dim=-1)
                 x = self.proj_fusion(torch.cat([x, semantics], dim=-1))
                 p = self.patch_size * 2
-                x = x.reshape(shape=(N, H//p, W//p, 2, 2, D))
+                x = x.reshape(shape=(N, H // p, W // p, 2, 2, D))
                 x = torch.einsum("nhwpqc->nchpwq", x)
-                x = x.reshape(shape=(N, D, (H//p)*2, (W//p)*2))
+                x = x.reshape(shape=(N, D, (H // p) * 2, (W // p) * 2))
                 x = x.flatten(2).transpose(1, 2)
 
         x = self.final_layer(x, t)
         x = self.unpatchify(x, height=H, width=W)
         return x
+
 
 def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=0):
     """
@@ -280,7 +306,9 @@ def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=
     grid = grid.reshape([2, 1, h, w])
     pos_embed = get_2d_sincos_pos_embed_from_grid(embed_dim, grid)
     if cls_token and extra_tokens > 0:
-        pos_embed = np.concatenate([np.zeros([extra_tokens, embed_dim]), pos_embed], axis=0)
+        pos_embed = np.concatenate(
+            [np.zeros([extra_tokens, embed_dim]), pos_embed], axis=0
+        )
     return pos_embed
 
 
@@ -312,4 +340,3 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
 
     emb = np.concatenate([emb_sin, emb_cos], axis=1)  # (M, D)
     return emb
-
